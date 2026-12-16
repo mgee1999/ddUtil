@@ -1,0 +1,54 @@
+#!/usr/bin/env python3
+"""ddUtil (Disk Destroyer Util) — CLI entrypoint."""
+import os
+import sys
+
+# Resolve symlinks so local modules import reliably when invoked via ~/.local/bin/ddutil
+ROOT = os.path.dirname(os.path.realpath(__file__))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import disks
+import tui
+
+
+def main():
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print(
+            "ddUtil // Disk Destroyer Util\n"
+            "Fast macOS TUI for safely wiping/formatting external physical drives (ExFAT MBR)\n"
+            "and flashing bootable ISOs with a Ranger-style picker + Ubuntu apt progress bar.\n\n"
+            "Usage:\n"
+            "  ddutil            Launch interactive TUI\n"
+            "  ddutil --list     Print detected safe external physical drives and exit\n"
+            "  ddutil --help     Show this help\n\n"
+            "Keybindings inside TUI:\n"
+            "  ↑/↓ or j/k        Select drive\n"
+            "  Enter             Wipe & format selected drive to ExFAT (macOS + Windows)\n"
+            "  i                 Open Ranger-style ISO picker & flash bootable drive\n"
+            "  e                 Safely eject selected drive\n"
+            "  r                 Refresh external drive list\n"
+            "  q                 Quit\n"
+        )
+        return
+    if "--list" in args:
+        found = disks.list_external_disks()
+        if not found:
+            print("No external physical drives detected.")
+            return
+        for d in found:
+            ro = " [READ-ONLY]" if not d.writable else ""
+            print(
+                f"{d.device_node:<10} {d.media_name:<24} {disks.human_bytes(d.size_bytes):>10}  "
+                f"{d.bus_protocol:<8} {d.short_scheme:<5} {d.summary_volumes}{ro}"
+            )
+        return
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        sys.stderr.write("ddUtil requires an interactive terminal (TTY). Use --list for non-interactive output.\n")
+        sys.exit(1)
+    tui.main()
+
+
+if __name__ == "__main__":
+    main()
