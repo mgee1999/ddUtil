@@ -12,10 +12,14 @@ import curses
 from datetime import datetime
 import os
 import subprocess
+import sys
 import time
 from typing import Dict, List, Optional, Tuple
 
 import disks
+import ventoy
+
+VERSION = "1.1.0"
 
 # Color pair IDs
 C_HEADER = 1
@@ -164,6 +168,7 @@ class DDUtilApp:
     def __init__(self, stdscr):
         self.stdscr = stdscr
         self.disks: List[disks.DiskInfo] = []
+        self.ventoy_map: Dict[str, ventoy.VentoyInfo] = {}
         self.sel = 0
         self.last_refresh = ""
         self.flash_msg = ""
@@ -177,6 +182,7 @@ class DDUtilApp:
     def refresh_disks(self, announce: bool = False):
         prev_id = self.disks[self.sel].identifier if self.disks and self.sel < len(self.disks) else None
         self.disks = disks.list_external_disks()
+        self.ventoy_map = {d.identifier: ventoy.inspect_ventoy(d) for d in self.disks}
         self.last_refresh = datetime.now().strftime("%H:%M:%S")
         if prev_id:
             idx = next((i for i, d in enumerate(self.disks) if d.identifier == prev_id), 0)
@@ -185,10 +191,12 @@ class DDUtilApp:
             self.sel = min(self.sel, max(0, len(self.disks) - 1))
         if announce:
             n = len(self.disks)
+            vn = sum(1 for v in self.ventoy_map.values() if v.is_ventoy)
+            vnote = f" ({vn} Ventoy)" if vn else ""
             self.set_flash(
                 f"Refreshed at {self.last_refresh}: {n} external physical drive"
                 + ("" if n == 1 else "s")
-                + " found."
+                + f"{vnote} found."
             )
 
     # ------------------------------------------------------------ Main screen
@@ -222,6 +230,12 @@ class DDUtilApp:
             elif ch in (ord("i"), ord("I")):
                 self.flow_flash_iso()
                 self.refresh_disks(announce=False)
+            elif ch in (ord("v"), ord("V")):
+                if not self.disks:
+                    self.set_flash("No external drives connected — plug one in, press [r], then [v] for Ventoy.", err=True)
+                else:
+                    self.flow_ventoy(self.disks[self.sel])
+                    self.refresh_disks(announce=False)
             elif ch in (ord("e"), ord("E")):
                 if self.disks:
                     self._quick_eject(self.disks[self.sel])
@@ -246,7 +260,7 @@ class DDUtilApp:
 
         draw_header(
             win,
-            "ddUtil // Disk Destroyer Util",
+            f"ddUtil v{VERSION} // Disk Destroyer Util",
             "SAFE: EXTERNAL PHYSICAL ONLY",
         )
 
@@ -297,7 +311,7 @@ class DDUtilApp:
                 win,
                 table_y + 5,
                 4,
-                "• Press [i] to browse ISOs with the Ranger picker",
+                "• Press [i] to browse ISOs with the Ranger picker  ·  [v] for Ventoy setup & ISO manager",
                 0,
             )
         else:
@@ -310,8 +324,14 @@ class DDUtilApp:
             for idx, d in enumerate(self.disks[:max_rows]):
                 y = table_y + 2 + idx
                 is_sel = idx == self.sel
-                ro_tag = " [READ-ONLY]" if not d.writable else ""
-                name_s = (d.media_name + ro_tag)[:24]
+                vinfo = self.ventoy_map.get(d.identifier)
+                tags = []
+                if vinfo and vinfo.is_ventoy:
+                    tags.append("[VENTOY]")
+                if not d.writable:
+                    tags.append("[RO]")
+                tag_s = (" " + " ".join(tags)) if tags else ""
+                name_s = (d.media_name + tag_s)[:24]
                 line = (
                     f"{'>' if is_sel else ' '} {d.device_node:<11} {name_s:<24} "
                     f"{disks.human_bytes(d.size_bytes):>10}  {d.bus_protocol[:7]:<7} "
@@ -321,20 +341,24 @@ class DDUtilApp:
                     attr = curses.color_pair(C_SEL) | curses.A_BOLD
                     safe_add(win, y, 1, line.ljust(max(0, w - 2)), attr)
                 else:
-                    attr = curses.color_pair(C_RED) if not d.writable else 0
+                    attr = curses.color_pair(C_RED) if not d.writable else (
+                        curses.color_pair(C_GREEN) if (vinfo and vinfo.is_ventoy) else 0
+                    )
                     safe_add(win, y, 1, line, attr)
 
             # Detail card for highlighted drive
             sel_d = self.disks[self.sel]
+            sel_v = self.ventoy_map.get(sel_d.identifier)
             det_y = table_y + 3 + min(len(self.disks), max_rows)
             if det_y + 3 < h - 2:
                 safe_add(win, det_y, 1, "─" * max(0, w - 2), curses.color_pair(C_DIM) | curses.A_DIM)
+                vbadge = "  ·  [VENTOY READY — press 'v' to manage ISOs]" if (sel_v and sel_v.is_ventoy) else ""
                 safe_add(
                     win,
                     det_y + 1,
                     2,
                     f"Selected: {sel_d.device_node} (raw: {sel_d.raw_node})  ·  {sel_d.media_name}  ·  "
-                    f"{disks.human_bytes(sel_d.size_bytes)} ({sel_d.size_bytes:,} bytes)",
+                    f"{disks.human_bytes(sel_d.size_bytes)}{vbadge}",
                     curses.color_pair(C_GREEN) | curses.A_BOLD,
                 )
                 if sel_d.partitions:
@@ -346,7 +370,7 @@ class DDUtilApp:
 
         draw_footer(
             win,
-            " [↑/↓] Select  [Enter] Wipe & ExFAT  [i] Flash ISO (Ranger)  [e] Eject  [r] Refresh  [q] Quit ",
+            " [↑/↓] Select  [Enter] Wipe/ExFAT  [i] Flash ISO  [v] Ventoy  [e] Eject  [r] Refresh  [q] Quit ",
         )
         win.refresh()
 
@@ -1238,11 +1262,12 @@ class DDUtilApp:
         )
         redraw()
 
-        # Execute steps sequentially
+        # Execute steps sequentially (supports shell `cmd` OR Python `fn` steps)
         total_steps = len(steps)
         for s_idx, step in enumerate(steps, 1):
             label = step["label"]
-            cmd = step["cmd"]
+            cmd = step.get("cmd")
+            fn = step.get("fn")
             step_total = int(step.get("total_bytes") or 0)
             allow_enospc = bool(step.get("allow_enospc"))
 
@@ -1256,16 +1281,17 @@ class DDUtilApp:
             dd_start = time.time()
             last_bytes = 0
 
-            def on_progress(b_done: int, secs: float, spd: str):
+            def on_progress(b_done: int, secs: float, spd: str, override_total: int = 0):
                 nonlocal cur_pct, cur_indeterminate, cur_status, last_bytes
                 last_bytes = b_done
-                if step_total > 0:
+                tot = override_total or step_total
+                if tot > 0:
                     cur_indeterminate = False
-                    cur_pct = min(100.0, (b_done / step_total) * 100.0)
+                    cur_pct = min(100.0, (b_done / tot) * 100.0)
                     rate = b_done / max(0.05, secs or (time.time() - dd_start))
-                    eta = (step_total - b_done) / rate if rate > 0 and b_done < step_total else 0
+                    eta = (tot - b_done) / rate if rate > 0 and b_done < tot else 0
                     cur_status = (
-                        f"[{s_idx}/{total_steps}] {disks.human_bytes(b_done)} / {disks.human_bytes(step_total)} "
+                        f"[{s_idx}/{total_steps}] {disks.human_bytes(b_done)} / {disks.human_bytes(tot)} "
                         f"· {spd} · ETA {disks.human_eta(eta)}"
                     )
                 else:
@@ -1276,13 +1302,20 @@ class DDUtilApp:
                 pulse += 1
                 redraw()
 
-            rc = disks.run_streaming_command(
-                cmd,
-                on_line=lambda line: (add_log("  " + line), redraw()),
-                on_progress=on_progress,
-                poll_cancel=poll_cancel,
-                on_tick=on_tick,
-            )
+            if fn is not None:
+                try:
+                    rc = int(fn(lambda line: (add_log("  " + line), redraw()), on_progress, poll_cancel, on_tick))
+                except Exception as exc:
+                    add_log(f"✗ Error: {exc}")
+                    rc = 1
+            else:
+                rc = disks.run_streaming_command(
+                    cmd,
+                    on_line=lambda line: (add_log("  " + line), redraw()),
+                    on_progress=on_progress,
+                    poll_cancel=poll_cancel,
+                    on_tick=on_tick,
+                )
 
             # Full-disk dd of=/dev/rdiskN naturally ends with ENOSPC when hitting end of device
             if rc != 0 and allow_enospc and last_bytes >= int(step_total * 0.99):
@@ -1342,6 +1375,663 @@ class DDUtilApp:
                 redraw(scroll)
             elif ch == curses.KEY_RESIZE:
                 redraw(scroll)
+
+    # ------------------------------------------------- Ventoy Suite ([v])
+    def _reload_single_disk(self, did: str) -> Optional[disks.DiskInfo]:
+        self.refresh_disks(announce=False)
+        return next((x for x in self.disks if x.identifier == did), None)
+
+    def flow_ventoy(self, d: disks.DiskInfo):
+        """Entry point for [v]: manages an existing Ventoy drive or walks through creating one."""
+        vinfo = ventoy.inspect_ventoy(d)
+        if vinfo.is_ventoy:
+            self.flow_ventoy_manager(d)
+        else:
+            created = self.flow_ventoy_setup(d)
+            if created:
+                fresh = self._reload_single_disk(d.identifier)
+                if fresh and ventoy.inspect_ventoy(fresh).is_ventoy:
+                    self.flow_ventoy_manager(fresh)
+
+    def _prompt_ventoy_setup_options(self, d: disks.DiskInfo) -> Optional[Tuple[str, str, bool]]:
+        """Wizard screen for fresh Ventoy setup: (style, label, write_pro_json)."""
+        need_gpt = (d.size_bytes // 512) > 0xFFFFFFFF
+        style = "GPT" if need_gpt else "MBR"
+        label_buf = list("Ventoy")
+        pro_json = True
+        focus = 0  # 0=style, 1=label, 2=pro_json, 3=continue
+        cached = ventoy.cached_ventoy_versions()
+        cache_txt = f"Cached locally: Ventoy {cached[0][0]}" if cached else "Will fetch latest official release from github.com/ventoy/Ventoy (~20 MB)"
+
+        while True:
+            win = self.stdscr
+            win.erase()
+            h, w = win.getmaxyx()
+            draw_header(win, "ddUtil // Setup Ventoy Drive (Native macOS Installer)", d.device_node)
+
+            safe_add(
+                win,
+                2,
+                2,
+                f"Target:  {d.device_node}  ·  {d.media_name}  ·  {disks.human_bytes(d.size_bytes)} ({d.bus_protocol})",
+                curses.color_pair(C_GREEN) | curses.A_BOLD,
+            )
+            safe_add(
+                win,
+                3,
+                2,
+                "This drive is not yet set up as Ventoy. Configure options below (no VM needed!):",
+                curses.color_pair(C_DIM),
+            )
+            safe_add(win, 4, 2, cache_txt, curses.color_pair(C_CYAN))
+
+            # Row 0: Partition Style
+            r0_attr = curses.color_pair(C_SEL) | curses.A_BOLD if focus == 0 else curses.A_BOLD
+            style_desc = "MBR (Universal Legacy BIOS + UEFI)" if style == "MBR" else "GPT (UEFI + BIOS, required for >2 TB)"
+            safe_add(win, 6, 3, f"{'>' if focus == 0 else ' '} 1. Partition Style:   [ {style} ]  — {style_desc}", r0_attr)
+            if focus == 0:
+                safe_add(win, 7, 7, "Press [Space] or [←/→] to switch MBR / GPT", curses.color_pair(C_DIM))
+
+            # Row 1: Volume Label
+            r1_attr = curses.color_pair(C_SEL) | curses.A_BOLD if focus == 1 else curses.A_BOLD
+            typed_lbl = "".join(label_buf)
+            clean_lbl = disks.sanitize_volume_name(typed_lbl, default="Ventoy")
+            safe_add(win, 9, 3, f"{'>' if focus == 1 else ' '} 2. ExFAT Label:       [ {typed_lbl:<11} ]  (sanitized: {clean_lbl})", r1_attr)
+            if focus == 1:
+                safe_add(win, 10, 7, "Type to edit label (Backspace to delete, max 11 chars)", curses.color_pair(C_DIM))
+
+            # Row 2: Pro ventoy.json defaults
+            r2_attr = curses.color_pair(C_SEL) | curses.A_BOLD if focus == 2 else curses.A_BOLD
+            pj_s = "ON  (Win11 TPM/RAM + MSA bypass, Linux remount)" if pro_json else "OFF (stock Ventoy defaults)"
+            safe_add(win, 12, 3, f"{'>' if focus == 2 else ' '} 3. Pro ventoy.json:   [ {'✓' if pro_json else ' '} ]  {pj_s}", r2_attr)
+            if focus == 2:
+                safe_add(win, 13, 7, "Press [Space] to toggle tech-pro ventoy.json presets", curses.color_pair(C_DIM))
+
+            # Row 3: Continue
+            r3_attr = curses.color_pair(C_SEL) | curses.A_BOLD if focus == 3 else (curses.color_pair(C_GREEN) | curses.A_BOLD)
+            safe_add(win, 15, 3, f"{'>' if focus == 3 else ' '} [ Continue to Review & Install Ventoy ]", r3_attr)
+
+            draw_footer(win, " [↑/↓ Tab] Move  [Space/←/→] Toggle  [Enter] Next / Review  [Esc] Cancel ")
+            curses.curs_set(1 if focus == 1 else 0)
+            if focus == 1:
+                try:
+                    win.move(9, min(w - 1, 28 + len(typed_lbl)))
+                except curses.error:
+                    pass
+            win.refresh()
+
+            ch = win.getch()
+            if ch == 27:
+                curses.curs_set(0)
+                return None
+            elif ch in (curses.KEY_UP,):
+                focus = (focus - 1) % 4
+            elif ch in (curses.KEY_DOWN, 9):  # Down or Tab
+                focus = (focus + 1) % 4
+            elif focus == 0 and ch in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
+                if not need_gpt:
+                    style = "GPT" if style == "MBR" else "MBR"
+            elif focus == 2 and ch in (ord(" "), curses.KEY_LEFT, curses.KEY_RIGHT):
+                pro_json = not pro_json
+            elif focus == 1 and ch in (curses.KEY_BACKSPACE, 127, 8):
+                if label_buf:
+                    label_buf.pop()
+            elif focus == 1 and ch == 21:  # Ctrl+U
+                label_buf.clear()
+            elif focus == 1 and 32 <= ch <= 126 and len(label_buf) < 11:
+                c = chr(ch)
+                if c not in '\\/:*?"<>|':
+                    label_buf.append(c)
+            elif ch in (10, 13, curses.KEY_ENTER):
+                if focus < 3:
+                    focus += 1
+                else:
+                    curses.curs_set(0)
+                    return style, clean_lbl, pro_json
+            elif focus != 1 and ch in (ord("k"),):
+                focus = (focus - 1) % 4
+            elif focus != 1 and ch in (ord("j"),):
+                focus = (focus + 1) % 4
+
+    def flow_ventoy_setup(self, d: disks.DiskInfo) -> bool:
+        if not d.writable:
+            self.set_flash(f"{d.device_node} is hardware read-only and cannot be set up as Ventoy.", err=True)
+            return False
+
+        opts = self._prompt_ventoy_setup_options(d)
+        if not opts:
+            return False
+        style, vol_label, pro_json = opts
+
+        try:
+            _, p1_start, p1_end, p2_start, p2_end = ventoy.compute_layout(d.size_bytes, style)
+        except ValueError as e:
+            self.set_flash(str(e), err=True)
+            return False
+
+        p1_bytes = (p1_end - p1_start + 1) * 512
+        cluster_sectors = 256 if d.size_bytes > 32 * 1024 * 1024 * 1024 else 64
+
+        plan_lines: List[Tuple[str, int]] = [
+            ("ALL EXISTING DATA ON THIS DRIVE WILL BE ERASED TO INSTALL VENTOY:", curses.color_pair(C_RED) | curses.A_BOLD),
+            ("", 0),
+            (f"  Target Drive:   {d.device_node}  (raw: {d.raw_node})", curses.A_BOLD),
+            (f"  Media Name:     {d.media_name}  ·  {disks.human_bytes(d.size_bytes)} ({d.bus_protocol})", curses.color_pair(C_YELLOW) | curses.A_BOLD),
+            (f"  Ventoy Style:   {style}  ·  Partition 1: ExFAT [{vol_label}] ({disks.human_bytes(p1_bytes)})", curses.color_pair(C_GREEN) | curses.A_BOLD),
+            (f"  Boot Partition: Partition 2: VTOYEFI (32 MiB FAT16 @ LBA {p2_start}..{p2_end})", curses.color_pair(C_CYAN)),
+            (f"  Pro ventoy.json:{' Enabled (Win11 TPM/NRO bypass + Linux remount)' if pro_json else ' Disabled'}", 0),
+            ("", 0),
+            ("Steps to execute:", curses.color_pair(C_CYAN) | curses.A_BOLD),
+            ("  1. Ensure official Ventoy release payloads are cached (~/.cache/ddutil/ventoy/)", 0),
+            (f"  2. diskutil unmountDisk force {d.device_node}", 0),
+            (f"  3. Write official Ventoy {style} table + boot.img + core.img + 32 MiB VTOYEFI to {d.raw_node}", 0),
+            (f"  4. Format /dev/r{d.identifier}s1 as ExFAT [{vol_label}] (-c {cluster_sectors})", 0),
+            (f"  5. Mount /dev/{d.identifier}s1, hide VTOYEFI (/dev/{d.identifier}s2)" + (" & write ventoy.json" if pro_json else ""), 0),
+        ]
+
+        if not self._confirm_screen(
+            f"INSTALL VENTOY ({style})",
+            plan_lines,
+            f"Press [y] to WIPE & INSTALL VENTOY ({style}) onto {d.device_node} ({d.media_name}), or [n] to cancel.",
+        ):
+            self.set_flash("Ventoy setup cancelled.")
+            return False
+
+        if not acquire_sudo(self.stdscr):
+            self.set_flash("sudo authentication failed — Ventoy setup cancelled.", err=True)
+            return False
+
+        state = {"ver": "", "cache_dir": ""}
+        ventoy_py = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ventoy.py")
+
+        def step_fetch(log, on_prog, poll_cancel, on_tick):
+            ver, cdir = ventoy.fetch_latest_ventoy_payloads(
+                on_line=log,
+                on_progress=lambda got, tot, spd: (on_prog(got, 1.0, spd, override_total=tot), on_tick()),
+                prefer_cache=True,
+            )
+            state["ver"] = ver
+            state["cache_dir"] = cdir
+            return 0
+
+        def step_write_raw(log, on_prog, poll_cancel, on_tick):
+            cmd = [
+                "sudo",
+                sys.executable,
+                ventoy_py,
+                "--write-raw",
+                d.identifier,
+                style,
+                state["cache_dir"],
+                str(d.size_bytes),
+                d.media_name,
+            ]
+            return disks.run_streaming_command(
+                cmd,
+                on_line=log,
+                on_progress=lambda b, s, sp: on_prog(b, s, sp, override_total=ventoy.VENTOY_EFI_BYTES),
+                poll_cancel=poll_cancel,
+                on_tick=on_tick,
+            )
+
+        def step_format_and_mount(log, on_prog, poll_cancel, on_tick):
+            part1 = f"/dev/{d.identifier}s1"
+            rpart1 = f"/dev/r{d.identifier}s1"
+            part2 = f"/dev/{d.identifier}s2"
+            log(f"Waiting for macOS to detect {part1} after partition table write…")
+            subprocess.run(["diskutil", "unmountDisk", "force", d.device_node], capture_output=True)
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if os.path.exists(rpart1):
+                    break
+                on_tick()
+                time.sleep(0.3)
+            if not os.path.exists(rpart1):
+                # Trigger an explicit re-probe via diskutil list
+                subprocess.run(["diskutil", "list", d.device_node], capture_output=True)
+                time.sleep(1.0)
+            if not os.path.exists(rpart1):
+                log(f"✗ {rpart1} did not appear — try unplugging & replugging the USB drive.")
+                return 1
+
+            subprocess.run(["diskutil", "unmountDisk", "force", d.device_node], capture_output=True)
+            fmt_cmd = ["sudo", "newfs_exfat", "-v", vol_label, "-c", str(cluster_sectors), rpart1]
+            rc = disks.run_streaming_command(fmt_cmd, on_line=log, poll_cancel=poll_cancel, on_tick=on_tick)
+            if rc != 0:
+                return rc
+
+            subprocess.run(["sync"], capture_output=True)
+            time.sleep(0.8)
+            log(f"Mounting {part1} and hiding VTOYEFI ({part2})…")
+            subprocess.run(["diskutil", "unmount", part2], capture_output=True)
+            r_mnt = subprocess.run(["diskutil", "mount", part1], capture_output=True, text=True)
+            if r_mnt.stdout.strip():
+                log(r_mnt.stdout.strip())
+            if r_mnt.returncode != 0:
+                log(f"! Warning: {part1} did not auto-mount immediately ({r_mnt.stderr.strip()})")
+                return 0
+
+            # Find mount point and write optional ventoy.json
+            if pro_json:
+                fresh = disks.list_external_disks()
+                fdisk = next((x for x in fresh if x.identifier == d.identifier), None)
+                fv = ventoy.inspect_ventoy(fdisk) if fdisk else None
+                if fv and fv.data_mount:
+                    jp = ventoy.save_ventoy_control(fv.data_mount, dict(ventoy.DEFAULT_CONTROL_SETTINGS))
+                    log(f"✓ Wrote pro defaults to {jp}")
+            subprocess.run(["sync"], capture_output=True)
+            return 0
+
+        steps = [
+            {"label": "Fetching / verifying official Ventoy payloads", "fn": step_fetch, "total_bytes": 0},
+            {"label": f"Unmounting {d.device_node}", "cmd": ["diskutil", "unmountDisk", "force", d.device_node], "total_bytes": 0},
+            {"label": f"Writing Ventoy {style} bootloader & 32 MiB VTOYEFI", "fn": step_write_raw, "total_bytes": ventoy.VENTOY_EFI_BYTES},
+            {"label": f"Formatting Partition 1 as ExFAT [{vol_label}] & mounting", "fn": step_format_and_mount, "total_bytes": 0},
+        ]
+
+        ok = self.run_operation_screen(
+            title=f"INSTALLING VENTOY ({style}) → {d.device_node} ({d.media_name})",
+            target_disk=d,
+            steps=steps,
+        )
+        if ok:
+            self.set_flash(f"Ventoy {state['ver']} ({style}) installed on {d.device_node}! Opening Ventoy Manager…")
+        else:
+            self.set_flash(f"Ventoy setup on {d.device_node} failed.", err=True)
+        return ok
+
+    def flow_ventoy_manager(self, d: disks.DiskInfo):
+        """Interactive manager for an existing Ventoy USB drive: add/remove ISOs, edit ventoy.json, fix macOS mounts, upgrade bootloader."""
+        did = d.identifier
+        sel = 0
+        scroll = 0
+        note = ""
+        note_err = False
+        auto_mount_tried = False
+
+        while True:
+            cur_disk = self._reload_single_disk(did)
+            if not cur_disk:
+                self.set_flash(f"{d.device_node} was disconnected or ejected.")
+                return
+            vinfo = ventoy.inspect_ventoy(cur_disk)
+            if not vinfo.is_ventoy:
+                self.set_flash(f"{cur_disk.device_node} is no longer a Ventoy drive.")
+                return
+
+            # Auto-fix classic macOS quirk on entry: mount data partition & hide VTOYEFI
+            if not auto_mount_tried and (not vinfo.data_mount or vinfo.efi_mount):
+                auto_mount_tried = True
+                ok_m, m_msg = ventoy.fix_macos_ventoy_mounts(vinfo)
+                note = ("Auto-fixed macOS mounts: " + m_msg) if ok_m else m_msg
+                note_err = not ok_m
+                cur_disk = self._reload_single_disk(did)
+                if not cur_disk:
+                    return
+                vinfo = ventoy.inspect_ventoy(cur_disk)
+
+            isos = vinfo.isos
+            if isos:
+                sel = max(0, min(sel, len(isos) - 1))
+            else:
+                sel = 0
+
+            win = self.stdscr
+            win.erase()
+            h, w = win.getmaxyx()
+            ver_s = f"v{vinfo.ventoy_version} " if vinfo.ventoy_version else ""
+            draw_header(
+                win,
+                f"ddUtil // Ventoy Manager {ver_s}— {cur_disk.device_node} ({cur_disk.media_name})",
+                f"{vinfo.scheme} · {disks.human_bytes(cur_disk.size_bytes)}",
+            )
+
+            # Status panel
+            if vinfo.data_mount:
+                mnt_line = (
+                    f"Data Partition: /dev/{vinfo.data_part} [{vinfo.data_label}]  ·  Mounted at {vinfo.data_mount}  ·  "
+                    f"Free: {disks.human_bytes(vinfo.free_bytes)} / {disks.human_bytes(vinfo.total_data_bytes)}"
+                )
+                safe_add(win, 2, 2, mnt_line, curses.color_pair(C_GREEN) | curses.A_BOLD)
+            else:
+                safe_add(
+                    win,
+                    2,
+                    2,
+                    f"Data Partition: /dev/{vinfo.data_part} ({vinfo.data_fs or 'unknown'}) is NOT mounted — press [m] to mount!",
+                    curses.color_pair(C_YELLOW) | curses.A_BOLD,
+                )
+
+            efi_state = f"mounted at {vinfo.efi_mount} (press [m] to hide)" if vinfo.efi_mount else "cleanly hidden ✓"
+            has_json = bool(vinfo.data_mount and os.path.isfile(ventoy.ventoy_json_path(vinfo.data_mount)))
+            safe_add(
+                win,
+                3,
+                2,
+                f"VTOYEFI: /dev/{vinfo.efi_part} ({efi_state})   ·   ventoy.json: {'configured ✓' if has_json else 'not set (press [c])'}",
+                curses.color_pair(C_DIM),
+            )
+            if note:
+                safe_add(win, 4, 2, note, curses.color_pair(C_RED if note_err else C_CYAN) | curses.A_BOLD)
+
+            # ISO Table
+            table_y = 6
+            body_h = max(3, h - table_y - 3)
+            if not vinfo.data_mount:
+                safe_add(
+                    win,
+                    table_y + 1,
+                    4,
+                    "Mount the Ventoy data partition with [m] to view and add ISOs.",
+                    curses.color_pair(C_YELLOW),
+                )
+                safe_add(
+                    win,
+                    table_y + 2,
+                    4,
+                    "(If the drive is NTFS, macOS mounts it read-only — press [w] to re-setup cleanly as ExFAT.)",
+                    curses.color_pair(C_DIM),
+                )
+            elif not isos:
+                safe_add(
+                    win,
+                    table_y + 1,
+                    4,
+                    "No bootable ISOs on this Ventoy drive yet!",
+                    curses.color_pair(C_YELLOW) | curses.A_BOLD,
+                )
+                safe_add(
+                    win,
+                    table_y + 2,
+                    4,
+                    "Press [a] to open the Ranger ISO picker and copy an ISO onto this drive.",
+                    0,
+                )
+            else:
+                hdr = f"  {'BOOTABLE IMAGE (ON VENTOY DRIVE)':<56} {'SIZE':>10}"
+                safe_add(win, table_y, 1, hdr, curses.color_pair(C_CYAN) | curses.A_BOLD)
+                safe_add(win, table_y + 1, 1, "─" * max(0, w - 2), curses.color_pair(C_DIM) | curses.A_DIM)
+                list_h = max(1, body_h - 2)
+                if sel < scroll:
+                    scroll = sel
+                elif sel >= scroll + list_h:
+                    scroll = sel - list_h + 1
+                for row_i in range(list_h):
+                    idx = scroll + row_i
+                    if idx >= len(isos):
+                        break
+                    iso = isos[idx]
+                    is_sel = idx == sel
+                    name_w = max(20, w - 18)
+                    line = f"{'>' if is_sel else ' '} {iso.rel_path[:name_w]:<{name_w}} {disks.human_bytes(iso.size_bytes):>10}"
+                    attr = curses.color_pair(C_SEL) | curses.A_BOLD if is_sel else 0
+                    safe_add(win, table_y + 2 + row_i, 1, line.ljust(max(0, w - 2)) if is_sel else line, attr)
+
+            draw_footer(
+                win,
+                " [a] Add ISO (Ranger)  [d] Delete ISO  [c] ventoy.json  [m] Fix Mounts  [u] Update Boot  [w] Re-Setup  [e] Eject  [Esc] Back ",
+            )
+            win.refresh()
+
+            ch = win.getch()
+            note = ""
+            note_err = False
+
+            if ch in (27, ord("q"), ord("Q")):
+                return
+            elif ch in (ord("r"), ord("R")):
+                note = "Refreshed Ventoy drive status."
+            elif ch in (curses.KEY_UP, ord("k")):
+                if isos:
+                    sel = (sel - 1) % len(isos)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                if isos:
+                    sel = (sel + 1) % len(isos)
+            elif ch in (ord("m"), ord("M")):
+                ok_m, m_msg = ventoy.fix_macos_ventoy_mounts(vinfo)
+                note, note_err = m_msg, not ok_m
+            elif ch in (ord("a"), ord("A")):
+                if not vinfo.data_mount:
+                    note, note_err = "Mount the data partition first with [m].", True
+                    continue
+                if not os.access(vinfo.data_mount, os.W_OK):
+                    note, note_err = f"{vinfo.data_mount} is read-only (NTFS?). Press [w] to re-setup as ExFAT.", True
+                    continue
+                self._ventoy_add_iso(cur_disk, vinfo)
+            elif ch in (ord("d"), ord("D")):
+                if not isos:
+                    continue
+                victim = isos[sel]
+                if self._confirm_screen(
+                    "DELETE ISO FROM VENTOY",
+                    [
+                        ("Remove this ISO from your Ventoy drive?", curses.color_pair(C_YELLOW) | curses.A_BOLD),
+                        ("", 0),
+                        (f"  File:  {victim.rel_path}", curses.A_BOLD),
+                        (f"  Size:  {disks.human_bytes(victim.size_bytes)}", 0),
+                        (f"  Drive: {cur_disk.device_node} ({vinfo.data_mount})", curses.color_pair(C_DIM)),
+                    ],
+                    f"Press [y] to DELETE {victim.name}, or [n] to cancel.",
+                ):
+                    try:
+                        os.remove(victim.full_path)
+                        subprocess.run(["sync"], capture_output=True)
+                        note = f"Deleted {victim.name} ({disks.human_bytes(victim.size_bytes)} freed)."
+                    except OSError as e:
+                        note, note_err = f"Delete failed: {e}", True
+            elif ch in (ord("c"), ord("C")):
+                if not vinfo.data_mount:
+                    note, note_err = "Mount the data partition first with [m].", True
+                    continue
+                saved = self._ventoy_edit_config(cur_disk, vinfo)
+                if saved:
+                    note = f"Saved {saved}"
+            elif ch in (ord("u"), ord("U")):
+                self._ventoy_update_bootloader(cur_disk, vinfo)
+            elif ch in (ord("w"), ord("W")):
+                self.flow_ventoy_setup(cur_disk)
+            elif ch in (ord("e"), ord("E")):
+                self._quick_eject(cur_disk)
+                return
+
+    def _ventoy_add_iso(self, d: disks.DiskInfo, vinfo: ventoy.VentoyInfo):
+        iso_path = self.ranger_pick_iso(start_dir=os.path.expanduser("~/Downloads"))
+        if not iso_path:
+            return
+        try:
+            iso_size = os.path.getsize(iso_path)
+        except OSError as e:
+            self.set_flash(f"Cannot read file: {e}", err=True)
+            return
+
+        fname = os.path.basename(iso_path)
+        if vinfo.free_bytes and iso_size > vinfo.free_bytes - 32 * 1024 * 1024:
+            self._confirm_screen(
+                "NOT ENOUGH SPACE ON VENTOY",
+                [
+                    ("The selected ISO is larger than the free space on your Ventoy partition:", curses.color_pair(C_RED) | curses.A_BOLD),
+                    ("", 0),
+                    (f"  ISO:        {fname} ({disks.human_bytes(iso_size)})", curses.A_BOLD),
+                    (f"  Free space: {disks.human_bytes(vinfo.free_bytes)} on {vinfo.data_mount}", curses.color_pair(C_YELLOW)),
+                    ("", 0),
+                    ("Delete an existing ISO with [d] first to make room.", 0),
+                ],
+                "Press [n] or [Esc] to return.",
+            )
+            return
+
+        # Respect VTOY_DEFAULT_SEARCH_ROOT if set in ventoy.json
+        ctrl = ventoy.load_ventoy_control(vinfo.data_mount)
+        sub = (ctrl.get("VTOY_DEFAULT_SEARCH_ROOT") or "").strip().strip("/")
+        dest_dir = os.path.join(vinfo.data_mount, sub) if sub else vinfo.data_mount
+        dest_file = os.path.join(dest_dir, fname)
+
+        if os.path.exists(dest_file):
+            if not self._confirm_screen(
+                "ISO ALREADY ON VENTOY",
+                [
+                    (f"{fname} already exists at {dest_file}!", curses.color_pair(C_YELLOW) | curses.A_BOLD),
+                    ("", 0),
+                    (f"  Existing size: {disks.human_bytes(os.path.getsize(dest_file))}", 0),
+                    (f"  New ISO size:  {disks.human_bytes(iso_size)}", 0),
+                ],
+                f"Press [y] to OVERWRITE {fname}, or [n] to cancel.",
+            ):
+                return
+
+        def step_copy(log, on_prog, poll_cancel, on_tick):
+            ok, _ = ventoy.copy_iso_to_ventoy(
+                iso_path,
+                dest_dir,
+                on_line=log,
+                on_progress=lambda b, s, sp: on_prog(b, s, sp, override_total=iso_size),
+                poll_cancel=poll_cancel,
+                on_tick=on_tick,
+            )
+            return 0 if ok else 1
+
+        self.run_operation_screen(
+            title=f"ADDING {fname} → VENTOY ({vinfo.data_label})",
+            target_disk=d,
+            steps=[{"label": f"Copying {fname} to {dest_dir} (4 MB chunks + fsync)", "fn": step_copy, "total_bytes": iso_size}],
+        )
+
+    def _ventoy_edit_config(self, d: disks.DiskInfo, vinfo: ventoy.VentoyInfo) -> Optional[str]:
+        """Interactive TUI editor for <Ventoy>/ventoy/ventoy.json control settings."""
+        cfg = ventoy.load_ventoy_control(vinfo.data_mount)
+        fields = [
+            ("VTOY_WIN11_BYPASS_CHECK", "Windows 11 TPM / RAM / SecureBoot Bypass", "bool"),
+            ("VTOY_WIN11_BYPASS_NRO", "Windows 11 Online Account (NRO) Bypass", "bool"),
+            ("VTOY_LINUX_REMOUNT", "Allow Linux Live OS to Access Ventoy Partition", "bool"),
+            ("VTOY_DEFAULT_MENU_MODE", "Default Boot Menu View", "menu_mode"),
+            ("VTOY_DEFAULT_SEARCH_ROOT", "ISO Search Folder", "search_root"),
+            ("VTOY_MENU_TIMEOUT", "Auto-Boot Menu Timeout", "timeout"),
+        ]
+        sel = 0
+        while True:
+            win = self.stdscr
+            win.erase()
+            h, w = win.getmaxyx()
+            draw_header(win, f"ddUtil // ventoy.json Settings — {vinfo.data_label}", d.device_node)
+            safe_add(win, 2, 2, f"File: {ventoy.ventoy_json_path(vinfo.data_mount)}", curses.color_pair(C_DIM))
+
+            for idx, (key, title, kind) in enumerate(fields):
+                y = 4 + idx * 2
+                is_sel = idx == sel
+                val = cfg.get(key, "")
+                if kind == "bool":
+                    disp = "[ON]  Enabled" if val == "1" else "[OFF] Disabled"
+                elif kind == "menu_mode":
+                    disp = "TreeView (1)" if val == "1" else "ListView (0)"
+                elif kind == "search_root":
+                    disp = val if val else "/ (scan entire drive)"
+                else:
+                    disp = f"{val}s" if val and val != "0" else "Disabled (0s)"
+                line = f"{'>' if is_sel else ' '} {title:<48}  {disp}"
+                attr = curses.color_pair(C_SEL) | curses.A_BOLD if is_sel else 0
+                safe_add(win, y, 2, line.ljust(min(w - 4, 78)) if is_sel else line, attr)
+
+            draw_footer(win, " [↑/↓] Move  [Space/Enter] Cycle Value  [s] Save ventoy.json  [Esc] Cancel ")
+            win.refresh()
+
+            ch = win.getch()
+            if ch in (27, ord("q")):
+                return None
+            elif ch in (curses.KEY_UP, ord("k")):
+                sel = (sel - 1) % len(fields)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                sel = (sel + 1) % len(fields)
+            elif ch in (ord(" "), 10, 13, curses.KEY_ENTER, curses.KEY_LEFT, curses.KEY_RIGHT):
+                key, _, kind = fields[sel]
+                cur = cfg.get(key, "")
+                if kind == "bool":
+                    cfg[key] = "0" if cur == "1" else "1"
+                elif kind == "menu_mode":
+                    cfg[key] = "0" if cur == "1" else "1"
+                elif kind == "search_root":
+                    opts_r = ["", "/ISOs", "/ISO"]
+                    cfg[key] = opts_r[(opts_r.index(cur) + 1) % len(opts_r)] if cur in opts_r else ""
+                elif kind == "timeout":
+                    opts_t = ["0", "5", "10", "30"]
+                    cfg[key] = opts_t[(opts_t.index(cur) + 1) % len(opts_t)] if cur in opts_t else "0"
+            elif ch in (ord("s"), ord("S")):
+                try:
+                    path = ventoy.save_ventoy_control(vinfo.data_mount, cfg)
+                    subprocess.run(["sync"], capture_output=True)
+                    return path
+                except OSError as e:
+                    self.set_flash(f"Failed saving ventoy.json: {e}", err=True)
+                    return None
+
+    def _ventoy_update_bootloader(self, d: disks.DiskInfo, vinfo: ventoy.VentoyInfo):
+        """Non-destructive Ventoy bootloader upgrade: preserves Partition 1 ISOs!"""
+        lines = [
+            ("NON-DESTRUCTIVE VENTOY BOOTLOADER UPDATE:", curses.color_pair(C_GREEN) | curses.A_BOLD),
+            ("", 0),
+            (f"  Target Drive:   {d.device_node} ({d.media_name})  ·  Style: {vinfo.scheme}", curses.A_BOLD),
+            (f"  Data Partition: /dev/{vinfo.data_part} [{vinfo.data_label}] — WILL NOT BE TOUCHED (your ISOs are safe!)", curses.color_pair(C_GREEN)),
+            (f"  Boot Partition: /dev/{vinfo.efi_part} (VTOYEFI) + MBR/core.img — updated to latest official Ventoy", curses.color_pair(C_CYAN)),
+        ]
+        if not self._confirm_screen(
+            "UPDATE VENTOY BOOTLOADER",
+            lines,
+            f"Press [y] to update Ventoy bootloader on {d.device_node} (ISOs preserved), or [n] to cancel.",
+        ):
+            return
+        if not acquire_sudo(self.stdscr):
+            self.set_flash("sudo authentication failed — update cancelled.", err=True)
+            return
+
+        state = {"ver": "", "cache_dir": ""}
+        ventoy_py = os.path.join(os.path.dirname(os.path.realpath(__file__)), "ventoy.py")
+
+        def step_fetch(log, on_prog, poll_cancel, on_tick):
+            ver, cdir = ventoy.fetch_latest_ventoy_payloads(
+                on_line=log,
+                on_progress=lambda got, tot, spd: (on_prog(got, 1.0, spd, override_total=tot), on_tick()),
+                prefer_cache=False,
+            )
+            state["ver"], state["cache_dir"] = ver, cdir
+            return 0
+
+        def step_update(log, on_prog, poll_cancel, on_tick):
+            cmd = [
+                "sudo",
+                sys.executable,
+                ventoy_py,
+                "--write-raw",
+                d.identifier,
+                vinfo.scheme or "MBR",
+                state["cache_dir"],
+                str(d.size_bytes),
+                d.media_name,
+                "--update-only",
+            ]
+            return disks.run_streaming_command(
+                cmd,
+                on_line=log,
+                on_progress=lambda b, s, sp: on_prog(b, s, sp, override_total=ventoy.VENTOY_EFI_BYTES),
+                poll_cancel=poll_cancel,
+                on_tick=on_tick,
+            )
+
+        def step_remount(log, on_prog, poll_cancel, on_tick):
+            subprocess.run(["sync"], capture_output=True)
+            time.sleep(0.5)
+            ok_m, m_msg = ventoy.fix_macos_ventoy_mounts(vinfo)
+            log(m_msg)
+            return 0 if ok_m else 0
+
+        self.run_operation_screen(
+            title=f"UPDATING VENTOY BOOTLOADER → {d.device_node}",
+            target_disk=d,
+            steps=[
+                {"label": "Fetching latest official Ventoy release", "fn": step_fetch, "total_bytes": 0},
+                {"label": f"Unmounting {d.device_node}", "cmd": ["diskutil", "unmountDisk", "force", d.device_node], "total_bytes": 0},
+                {"label": "Updating boot.img, core.img, and VTOYEFI (ISOs untouched)", "fn": step_update, "total_bytes": ventoy.VENTOY_EFI_BYTES},
+                {"label": "Remounting Ventoy data partition & hiding VTOYEFI", "fn": step_remount, "total_bytes": 0},
+            ],
+        )
 
 
 def main():

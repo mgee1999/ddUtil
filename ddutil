@@ -10,23 +10,30 @@ if ROOT not in sys.path:
 
 import disks
 import tui
+import ventoy
 
 
 def main():
     args = sys.argv[1:]
+    if "-v" in args or "--version" in args:
+        print(f"ddUtil {tui.VERSION}")
+        return
     if "-h" in args or "--help" in args:
         print(
-            "ddUtil // Disk Destroyer Util\n"
-            "Fast macOS TUI for safely wiping/formatting external physical drives (ExFAT MBR)\n"
-            "and flashing bootable ISOs with a Ranger-style picker + Ubuntu apt progress bar.\n\n"
+            f"ddUtil v{tui.VERSION} // Disk Destroyer Util\n"
+            "Fast macOS TUI for safely wiping/formatting external physical drives (ExFAT MBR),\n"
+            "flashing bootable ISOs, and creating/managing Ventoy multi-boot drives natively.\n\n"
             "Usage:\n"
             "  ddutil            Launch interactive TUI\n"
-            "  ddutil --list     Print detected safe external physical drives and exit\n"
+            "  ddutil --list     Print detected safe external physical drives (with Ventoy status)\n"
+            "  ddutil --version  Show version\n"
             "  ddutil --help     Show this help\n\n"
             "Keybindings inside TUI:\n"
             "  ↑/↓ or j/k        Select drive\n"
             "  Enter             Wipe & format selected drive to ExFAT (macOS + Windows)\n"
             "  i                 Open Ranger-style ISO picker & flash bootable drive\n"
+            "  v                 Ventoy Manager (add/remove ISOs, ventoy.json, fix macOS mounts)\n"
+            "                    or walk through native macOS Ventoy setup on a non-Ventoy drive\n"
             "  e                 Safely eject selected drive\n"
             "  r                 Refresh external drive list\n"
             "  q                 Quit\n"
@@ -38,10 +45,16 @@ def main():
             print("No external physical drives detected.")
             return
         for d in found:
-            ro = " [READ-ONLY]" if not d.writable else ""
+            vi = ventoy.inspect_ventoy(d)
+            tags = []
+            if vi.is_ventoy:
+                tags.append("[VENTOY]")
+            if not d.writable:
+                tags.append("[READ-ONLY]")
+            tag_s = (" " + " ".join(tags)) if tags else ""
             print(
                 f"{d.device_node:<10} {d.media_name:<24} {disks.human_bytes(d.size_bytes):>10}  "
-                f"{d.bus_protocol:<8} {d.short_scheme:<5} {d.summary_volumes}{ro}"
+                f"{d.bus_protocol:<8} {d.short_scheme:<5} {d.summary_volumes}{tag_s}"
             )
         return
     if not sys.stdin.isatty() or not sys.stdout.isatty():
